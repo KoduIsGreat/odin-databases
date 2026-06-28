@@ -97,10 +97,14 @@ columns :: proc(rows: ^Rows) -> []Column {
 // Values are BORROWED — valid only until the next call to next() or
 // rows_close().
 next :: proc(rows: ^Rows) -> bool {
-	if rows.closed {return false}
+	if rows.closed {
+		return false
+	}
 	if rows._values == nil {
 		cols := columns(rows)
-		if cols == nil {return false}
+		if cols == nil {
+			return false
+		}
 		alloc := rows.allocator if rows.allocator.procedure != nil else context.allocator
 		rows.allocator = alloc
 		rows.col_count = len(cols)
@@ -155,7 +159,9 @@ rows_close :: proc(rows: ^Rows) -> Error {
 		for &val in rows._values {
 			#partial switch &v in val {
 			case Custom_Value:
-				if v.free != nil {v.free(&v.storage, rows.allocator)}
+				if v.free != nil {
+					v.free(&v.storage, rows.allocator)
+				}
 			}
 		}
 	}
@@ -173,7 +179,9 @@ rows_close :: proc(rows: ^Rows) -> Error {
 	// A mid-stream iteration error is more useful than a close error, so it
 	// wins. Callers that consumed the loop without calling rows_err() still
 	// see it surfaced here.
-	if rows.err != nil {return rows.err}
+	if rows.err != nil {
+		return rows.err
+	}
 	return err
 }
 
