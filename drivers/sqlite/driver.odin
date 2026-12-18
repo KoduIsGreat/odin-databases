@@ -332,11 +332,21 @@ sqlite_open :: proc(
 		return nil, drv.Driver_Error{code = int(rc), message = "sqlite: failed to open"}
 	}
 
+	// Wait for a lock held by another connection instead of failing at once
+	// with SQLITE_BUSY: pooled connections (and database:exec, one connection
+	// per worker) write concurrently. Same default as common Go drivers.
+	sql3.busy_timeout(db, BUSY_TIMEOUT_MS)
+
 	conn := new(Sqlite_Conn, allocator)
 	conn.db = db
 	conn.allocator = allocator
 	return drv.Conn_Handle(conn), nil
 }
+
+// BUSY_TIMEOUT_MS is how long a statement waits for another connection's lock
+// before returning SQLITE_BUSY. Override per connection with
+// `PRAGMA busy_timeout = <ms>`.
+BUSY_TIMEOUT_MS :: 5000
 
 @(private)
 sqlite_close_conn :: proc(handle: drv.Conn_Handle) -> drv.Error {
