@@ -285,7 +285,7 @@ try_lock :: proc(t: ^testing.T, conn: ^sql.Conn, key: i64) -> bool {
 @(private = "file")
 Cancel_Ctx :: struct {
 	db:     ^sql.DB,
-	handle: sql.Conn_Handle,
+	id:     sql.Checkout_Id,
 }
 
 @(private = "file")
@@ -293,7 +293,7 @@ canceller :: proc(ctx: ^Cancel_Ctx) {
 	// Wait until the slow query is actually running on the server, then cancel
 	// it from this (separate) thread, the way a watchdog/event loop would.
 	time.sleep(300 * time.Millisecond)
-	sql.interrupt(ctx.db, ctx.handle)
+	sql.interrupt(ctx.db, ctx.id)
 }
 
 // A long-running query is aborted by interrupt() from another thread, returning
@@ -315,7 +315,7 @@ test_interrupt_cancels_query :: proc(t: ^testing.T) {
 	if cerr != nil {return}
 	defer sql.checkin(&conn)
 
-	ctx := Cancel_Ctx{db, conn.handle}
+	ctx := Cancel_Ctx{db, conn.id}
 	th := thread.create_and_start_with_poly_data(&ctx, canceller)
 	defer {
 		thread.join(th)

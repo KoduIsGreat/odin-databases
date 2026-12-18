@@ -81,7 +81,6 @@ stmt_query :: proc(stmt: ^Stmt, args: []Value, loc := #caller_location) -> (Rows
 
 	return Rows {
 			db     = nil, // does not own the connection
-			conn   = stmt.conn_handle,
 			handle = handle,
 			driver = stmt.driver,
 			query  = stmt.query,

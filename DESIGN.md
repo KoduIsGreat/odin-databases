@@ -118,8 +118,19 @@ and releases it; if nil, the caller manages the connection.
 | `sql.begin(&conn)` | nil | no |
 | `sql.query_row(db, ...)` | (n/a, eagerly detached) | yes, inside `query_row` |
 
-Owning objects also store the connection's `created_at` and pass it back to
-`pool_release`, so `max_lifetime` evictions fire at the correct time.
+Owning objects hold the pool's entry for the connection (`_pc`), which carries
+its `created_at` so `max_lifetime` evictions fire at the correct time.
+
+### Pool lifetime and cross-thread interrupt
+
+`close(db)` does not free the DB out from under other threads.
+It fails new checkouts and wakes blocked waiters with `Pool_Closed` at once, closes idle connections, then blocks until every checked-out connection has been returned (closing each as it comes back) and every waiter has left.
+Same semantics as Go's `DB.Close`.
+
+`interrupt(db, id)` takes a `Checkout_Id` (`Conn.id`), not a `Conn_Handle`.
+A handle is shared by every checkout of a connection and dangles once the pool closes it, so a watchdog holding one could interrupt a freed connection or someone else's later query.
+A `Checkout_Id` is unique per checkout: the pool only honours it while that checkout is live, and checkin waits for an in-flight interrupt on it before closing or reusing the connection.
+PostgreSQL caveat: its cancel is processed asynchronously server-side, so one sent as a query finishes can still hit the next statement on that session (a protocol limitation shared with libpq).
 
 ### Borrowed value semantics
 
@@ -426,9 +437,11 @@ a compile error. Because predicate constructors are generic over the column's
 where_(&b, ge(Users.age, 18))   // ge(c: Column($T), v: T); ge(Users.age, "x") won't compile
 ```
 
-`Column(T)` embeds `Column_Base` via `using`, so it converts implicitly to
-`Column_Base` in heterogeneous column lists (`select(&b, Users.id, Users.name)`)
-while staying type-checked in single-column predicates.
+`Column(T)` embeds `Column_Base` via `using`, so it stays type-checked in
+single-column predicates while still fitting heterogeneous column lists.
+Those lists are variadic `..^Column_Base` (`select(&b, &Users.id, &Users.name)`):
+Odin converts a `using`-embedded subtype in a variadic argument only through a
+pointer, not by value (by-value was rejected upstream in late 2026).
 
 ### Predicates are values; the builder is append-only
 

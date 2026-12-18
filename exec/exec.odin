@@ -73,7 +73,7 @@ Job :: struct {
 
 	// --- cancellation (atomic) ---
 	cancelled:   bool,
-	conn_handle: sql.Conn_Handle, // the connection run() is using, for interrupt
+	checkout:    sql.Checkout_Id, // the checkout run() is using, for interrupt; 0 = none
 }
 
 // Completer decides what happens to a (non-background) job after run returns,
@@ -98,7 +98,7 @@ Executor :: struct {
 	// hook clears it); read by cancel_all_inflight. Never written per-submit.
 	// Accessed atomically on every side since init/fini and cancellation run on
 	// different threads.
-	worker_conns: []sql.Conn_Handle,
+	worker_conns: []sql.Checkout_Id,
 
 	draining:    bool, // atomic — stops new admission; signals cooperative cancel
 	bg_inflight: int, // atomic — current detached jobs
@@ -124,7 +124,7 @@ executor_init :: proc(
 	ex.completer = completer
 	ex.bg_cap = bg_cap
 	ex.alloc = allocator
-	ex.worker_conns = make([]sql.Conn_Handle, db_workers, allocator)
+	ex.worker_conns = make([]sql.Checkout_Id, db_workers, allocator)
 
 	// One pinned connection per DB worker.
 	sql.set_max_open_conns(db, db_workers)
@@ -136,7 +136,7 @@ executor_init :: proc(
 }
 
 // db_worker_init runs once per DB worker, before it processes any task. It
-// checks out the worker's pinned connection and publishes its handle. Because
+// checks out the worker's pinned connection and publishes its checkout id. Because
 // the init hook completes before the worker's task loop begins, any job that
 // later runs on this worker is guaranteed to see tls_ok == true.
 @(private)
@@ -149,7 +149,7 @@ db_worker_init :: proc(t: ^thread.Thread, data: rawptr) {
 	}
 	tls_conn = conn
 	tls_ok = true
-	intrinsics.atomic_store(&ex.worker_conns[t.user_index], conn.handle)
+	intrinsics.atomic_store(&ex.worker_conns[t.user_index], conn.id)
 }
 
 // db_worker_fini runs once per DB worker at shutdown (during pool join) and
@@ -162,7 +162,7 @@ db_worker_fini :: proc(t: ^thread.Thread, data: rawptr) {
 		sql.checkin(&tls_conn)
 		tls_ok = false
 	}
-	intrinsics.atomic_store(&ex.worker_conns[t.user_index], sql.Conn_Handle(nil))
+	intrinsics.atomic_store(&ex.worker_conns[t.user_index], sql.Checkout_Id(0))
 }
 
 // The worker's pinned connection lives in thread-local storage. DB-pool workers
@@ -173,7 +173,7 @@ db_worker_fini :: proc(t: ^thread.Thread, data: rawptr) {
 
 // worker_entry is the single task body for every job. It points the context
 // allocator at the job's arena (so scan output is reclaimed with the job),
-// publishes the connection handle for cancellation, runs the work, then routes
+// publishes the checkout id for cancellation, runs the work, then routes
 // completion: background jobs finish-and-free here; request jobs go to the
 // completer.
 @(private)
@@ -187,14 +187,14 @@ worker_entry :: proc(t: thread.Task) {
 	conn: ^sql.Conn = nil
 	if tls_ok {
 		conn = &tls_conn
-		intrinsics.atomic_store(&job.conn_handle, tls_conn.handle)
+		intrinsics.atomic_store(&job.checkout, tls_conn.id)
 	}
 
 	if job.run != nil {
 		job.run(job, conn)
 	}
 
-	intrinsics.atomic_store(&job.conn_handle, nil)
+	intrinsics.atomic_store(&job.checkout, 0)
 
 	// Keep this pool's completed-task list bounded. pool_do_work appends one
 	// record per task to tasks_done and only pool_pop_done removes them, so a
@@ -319,8 +319,8 @@ is_cancelled :: proc(job: ^Job) -> bool {
 // is shut down (the usual order: stop the server loop, then executor_shutdown).
 cancel :: proc(job: ^Job) {
 	intrinsics.atomic_store(&job.cancelled, true)
-	if h := intrinsics.atomic_load(&job.conn_handle); h != nil {
-		sql.interrupt(job.exec.db, h)
+	if id := intrinsics.atomic_load(&job.checkout); id != 0 {
+		sql.interrupt(job.exec.db, id)
 	}
 }
 
@@ -329,8 +329,8 @@ cancel :: proc(job: ^Job) {
 @(private)
 cancel_all_inflight :: proc(ex: ^Executor) {
 	for i in 0 ..< len(ex.worker_conns) {
-		if h := intrinsics.atomic_load(&ex.worker_conns[i]); h != nil {
-			sql.interrupt(ex.db, h)
+		if id := intrinsics.atomic_load(&ex.worker_conns[i]); id != 0 {
+			sql.interrupt(ex.db, id)
 		}
 	}
 }

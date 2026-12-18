@@ -1,6 +1,5 @@
 package sql
 
-import "core:time"
 
 // Tx is an in-progress transaction.
 //
@@ -21,28 +20,28 @@ Tx :: struct {
 	conn_handle: Conn_Handle,
 	tx_handle:   Tx_Handle,
 	driver:      ^Driver,
-	created_at:  time.Time, // preserved for pool_release lifetime tracking
+	_pc:         ^Pool_Conn, // the owned checkout (db != nil only)
 	done:        bool,
 }
 
 // begin from the pool — checks out a connection, Tx owns it.
 @(private)
 db_begin :: proc(db: ^DB, opts := Tx_Options{}) -> (Tx, Error) {
-	conn, created_at, cerr := pool_acquire(db)
+	pc, cerr := pool_acquire(db)
 	if cerr != nil {return {}, cerr}
 
-	handle, terr := db.driver.begin(conn, opts)
+	handle, terr := db.driver.begin(pc.handle, opts)
 	if terr != nil {
-		pool_release(db, conn, created_at)
+		pool_release(db, pc)
 		return {}, terr
 	}
 
 	return Tx {
 			db          = db, // non-nil = we own the conn
-			conn_handle = conn,
+			conn_handle = pc.handle,
 			tx_handle   = handle,
 			driver      = db.driver,
-			created_at  = created_at,
+			_pc         = pc,
 		}, nil
 }
 
@@ -57,7 +56,6 @@ conn_begin :: proc(conn: ^Conn, opts := Tx_Options{}) -> (Tx, Error) {
 			conn_handle = conn.handle,
 			tx_handle   = handle,
 			driver      = conn.driver,
-			created_at  = conn.created_at,
 		}, nil
 }
 
@@ -108,7 +106,6 @@ tx_query :: proc(
 
 	return Rows {
 			db = nil,
-			conn = tx.conn_handle,
 			handle = handle,
 			driver = tx.driver,
 			query = query_str,
@@ -143,8 +140,8 @@ rollback :: proc(tx: ^Tx) -> Error {
 tx_release_conn :: proc(tx: ^Tx, err: Error) {
 	if tx.db == nil {return}
 	if err != nil {
-		pool_discard(tx.db, tx.conn_handle)
+		pool_discard(tx.db, tx._pc)
 	} else {
-		pool_release(tx.db, tx.conn_handle, tx.created_at)
+		pool_release(tx.db, tx._pc)
 	}
 }
