@@ -8,9 +8,11 @@
 //     any number of synchronous sql calls (queries, a multi-statement
 //     transaction, business logic) against the connection it is handed. This
 //     is plain sequential code; the "async" boundary is paid once, here.
-//   - finish(j):    DELIVER the result — runs wherever the Completer decides.
-//     It must not block or touch the database. With inline_completer it runs on
-//     the worker; database:exec/nbio's completer runs it on the loop thread.
+//   - finish(j):    DELIVER the result. It must not block or touch the
+//     database. By default it runs on the worker right after run, and the job
+//     is then freed. A job's on_done hook replaces that default: signal_done
+//     hands the job to a thread blocked in wait(); database:exec/nbio's submit
+//     installs one that runs finish on the submitting event-loop thread.
 //
 // Connections are PINNED one-per-DB-worker via the thread pool's start/stop
 // hooks (see db_worker_init / db_worker_fini). A run therefore always operates
@@ -57,7 +59,7 @@ Job :: struct {
 	lane:       Lane,
 	background: bool,
 	arena:      virtual.Arena, // per-job scratch; scan output lives here
-	done:       sync.Sema, // posted by signal_completer; waited on by wait()
+	done:       sync.Sema, // posted by signal_done; waited on by wait()
 
 	// --- provided by the caller ---
 	// run executes the blocking work on a worker thread. conn is the worker's
@@ -65,6 +67,11 @@ Job :: struct {
 	run:        proc(j: ^Job, conn: ^sql.Conn),
 	// finish delivers the result. May be nil. Must not block or use the DB.
 	finish:     proc(j: ^Job),
+	// on_done, if set, takes over completion once run returns (on the worker
+	// thread): it decides where finish runs and who frees the job. nil = run
+	// finish on the worker, then free the job. Ignored for background jobs,
+	// which always finish and free on the worker. See signal_done.
+	on_done:    proc(j: ^Job),
 	userdata:   rawptr, // optional handler payload (alternative to embedding). Named
 	// `userdata`, not `user`, so it does not collide with common embedder field names.
 
@@ -76,22 +83,12 @@ Job :: struct {
 	checkout:    sql.Checkout_Id, // the checkout run() is using, for interrupt; 0 = none
 }
 
-// Completer decides what happens to a (non-background) job after run returns,
-// and on which thread. notify is called once per job. Built-in completers:
-// inline_completer (finish + free on the worker) and signal_completer (wake a
-// wait()er and hand the job back to the caller). See completer.odin.
-Completer :: struct {
-	data:   rawptr,
-	notify: proc(data: rawptr, job: ^Job),
-}
-
 // Executor owns the worker pools, the pinned connections, and the background
 // admission gate. Construct with executor_init; tear down with executor_shutdown.
 Executor :: struct {
-	db:        ^sql.DB,
-	db_pool:   thread.Pool,
-	io_pool:   thread.Pool,
-	completer: Completer,
+	db:      ^sql.DB,
+	db_pool: thread.Pool,
+	io_pool: thread.Pool,
 
 	// worker->connection map, indexed by the worker's stable thread.user_index.
 	// Written once per worker at startup (init hook) and once at shutdown (fini
@@ -109,19 +106,18 @@ Executor :: struct {
 // executor_init starts the worker pools. It pins one connection per DB worker
 // and sets the sql pool's max_open to db_workers so those checkouts neither
 // block nor exceed the budget. io_workers handle the IO lane (no connection).
-// bg_cap caps in-flight fire-and-forget jobs. The completer governs delivery of
-// request jobs (see Completer).
+// bg_cap caps in-flight fire-and-forget jobs. How each job's result is
+// delivered is up to whoever submits it (see Job.on_done), so one executor can
+// serve event loops, blocking callers and background work at once.
 executor_init :: proc(
 	ex: ^Executor,
 	db: ^sql.DB,
 	db_workers: int,
 	io_workers: int,
 	bg_cap: int,
-	completer: Completer,
 	allocator := context.allocator,
 ) {
 	ex.db = db
-	ex.completer = completer
 	ex.bg_cap = bg_cap
 	ex.alloc = allocator
 	ex.worker_conns = make([]sql.Checkout_Id, db_workers, allocator)
@@ -174,8 +170,8 @@ db_worker_fini :: proc(t: ^thread.Thread, data: rawptr) {
 // worker_entry is the single task body for every job. It points the context
 // allocator at the job's arena (so scan output is reclaimed with the job),
 // publishes the checkout id for cancellation, runs the work, then routes
-// completion: background jobs finish-and-free here; request jobs go to the
-// completer.
+// completion: background jobs finish-and-free here; other jobs go to their
+// on_done hook, or finish-and-free here when they have none.
 @(private)
 worker_entry :: proc(t: thread.Task) {
 	job := cast(^Job)t.data
@@ -211,16 +207,45 @@ worker_entry :: proc(t: thread.Task) {
 
 @(private)
 complete :: proc(job: ^Job) {
-	ex := job.exec
 	if job.background {
-		if job.finish != nil {
-			job.finish(job)
-		}
-		job_destroy(job)
+		ex := job.exec
+		finish_and_destroy(job)
 		intrinsics.atomic_sub(&ex.bg_inflight, 1)
 		return
 	}
-	ex.completer.notify(ex.completer.data, job)
+	if job.on_done != nil {
+		job.on_done(job)
+		return
+	}
+	finish_and_destroy(job)
+}
+
+@(private)
+finish_and_destroy :: proc(job: ^Job) {
+	if job.finish != nil {
+		job.finish(job)
+	}
+	job_destroy(job)
+}
+
+// signal_done is an on_done hook for blocking callers: it wakes the thread in
+// wait(job) and leaves the job intact (finish is NOT run). The waiter reads
+// job.err and its outputs, then frees it with job_destroy. Scanned results
+// live in the job's arena, so read (or copy) them before destroying.
+//
+//   j := exec.new_job(&ex, My_Job)
+//   j.run = my_run
+//   j.on_done = exec.signal_done
+//   if !exec.submit_db(&ex, &j.base) { exec.job_destroy(&j.base); return }
+//   exec.wait(&j.base)
+//   defer exec.job_destroy(&j.base)
+signal_done :: proc(job: ^Job) {
+	sync.sema_post(&job.done)
+}
+
+// wait blocks until a job whose on_done is signal_done has completed.
+wait :: proc(job: ^Job) {
+	sync.sema_wait(&job.done)
 }
 
 // new_job allocates a job of your type T (which must embed Job as its first
@@ -235,8 +260,8 @@ new_job :: proc(ex: ^Executor, $T: typeid) -> ^T {
 }
 
 // job_destroy releases a job's arena and the job itself. Called automatically
-// by inline_completer and by the background path; call it yourself after wait()
-// when using signal_completer.
+// by the default completion and the background path; call it yourself after
+// wait() (signal_done), or when a submit_* call rejected the job.
 job_destroy :: proc(job: ^Job) {
 	alloc := job.exec.alloc
 	virtual.arena_destroy(&job.arena)
@@ -310,8 +335,8 @@ is_cancelled :: proc(job: ^Job) -> bool {
 }
 
 // cancel requests cancellation of a single job. Safe to call from any thread.
-//   - Still queued: run() is skipped when a worker picks it up; the completer
-//     is still notified, so the job is delivered/freed as usual.
+//   - Still queued: run() is skipped when a worker picks it up; completion
+//     still happens as usual (on_done / finish), so the job is not leaked.
 //   - Running: sets the cooperative flag (see is_cancelled) and, if the job is
 //     mid-query on a connection whose driver supports it, interrupts that query
 //     (which returns a driver error). A driver without interrupt support

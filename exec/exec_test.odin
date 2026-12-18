@@ -44,10 +44,11 @@ test_submit_and_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 1, 1, 4, signal_completer())
+	executor_init(&ex, db, 1, 1, 4)
 	defer executor_shutdown(&ex)
 
 	j := new_job(&ex, Setup_Job)
+	j.on_done = signal_done
 	j.run = setup_run
 	testing.expect(t, submit_db(&ex, &j.base))
 
@@ -105,10 +106,11 @@ test_multi_step_tx :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 1, 1, 4, signal_completer())
+	executor_init(&ex, db, 1, 1, 4)
 	defer executor_shutdown(&ex)
 
 	j := new_job(&ex, Tx_Job)
+	j.on_done = signal_done
 	j.run = tx_run
 	testing.expect(t, submit_db(&ex, &j.base))
 
@@ -144,10 +146,11 @@ test_cooperative_cancel :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 1, 1, 4, signal_completer())
+	executor_init(&ex, db, 1, 1, 4)
 	defer executor_shutdown(&ex)
 
 	j := new_job(&ex, Cancel_Job)
+	j.on_done = signal_done
 	j.run = cancel_run
 	testing.expect(t, submit_db(&ex, &j.base))
 
@@ -177,7 +180,7 @@ test_bg_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 1, 2, 2, inline_completer()) // bg_cap = 2
+	executor_init(&ex, db, 1, 2, 2) // bg_cap = 2
 	defer executor_shutdown(&ex)
 
 	gate: sync.Sema
@@ -195,7 +198,7 @@ test_bg_bounded :: proc(t: ^testing.T) {
 	testing.expect(t, drain(&ex, 2 * time.Second))
 }
 
-// --- test 5: inline_completer runs finish on the worker and frees the job ---
+// --- test 5: by default finish runs on the worker and the job is freed ---
 
 Inc_Job :: struct {
 	using base: Job,
@@ -209,12 +212,12 @@ inc_finish :: proc(jb: ^Job) {
 }
 
 @(test)
-test_inline_completer :: proc(t: ^testing.T) {
+test_default_completion :: proc(t: ^testing.T) {
 	db, oerr := sql.open(&sqlite.driver, ":memory:")
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 2, 1, 4, inline_completer())
+	executor_init(&ex, db, 2, 1, 4)
 	defer executor_shutdown(&ex)
 
 	counter: int
@@ -248,7 +251,7 @@ test_graceful_shutdown_drains_queue :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 2, 1, 16, inline_completer()) // 2 DB workers
+	executor_init(&ex, db, 2, 1, 16) // 2 DB workers
 
 	counter: int
 	N :: 10
@@ -276,7 +279,7 @@ test_done_list_bounded :: proc(t: ^testing.T) {
 
 	WORKERS :: 2
 	ex: Executor
-	executor_init(&ex, db, WORKERS, 1, 4, inline_completer())
+	executor_init(&ex, db, WORKERS, 1, 4)
 	defer executor_shutdown(&ex)
 
 	N :: 60
@@ -320,23 +323,25 @@ test_cancelled_before_start_skips_run :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: Executor
-	executor_init(&ex, db, 1, 1, 4, signal_completer())
+	executor_init(&ex, db, 1, 1, 4)
 	defer executor_shutdown(&ex)
 
 	gate: sync.Sema
 	blocker := new_job(&ex, Queued_Job)
+	blocker.on_done = signal_done
 	blocker.run = queued_blocker_run
 	blocker.userdata = &gate
 	testing.expect(t, submit_db(&ex, &blocker.base))
 
 	j := new_job(&ex, Queued_Job)
+	j.on_done = signal_done
 	j.run = queued_run
 	testing.expect(t, submit_db(&ex, &j.base)) // queued behind the blocker
 	cancel(&j.base) // e.g. its deadline fired while it waited
 
 	sync.sema_post(&gate)
 	wait(&blocker.base)
-	wait(&j.base) // still completes (the completer is notified)...
+	wait(&j.base) // still completes (on_done runs)...
 	testing.expect(t, !intrinsics.atomic_load(&j.ran)) // ...without running
 	job_destroy(&blocker.base)
 	job_destroy(&j.base)

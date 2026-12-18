@@ -79,7 +79,7 @@ test_delivery_on_loop_thread :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 1, 1, 4, completer())
+	exec.executor_init(&ex, db, 1, 1, 4)
 	defer exec.executor_shutdown(&ex)
 
 	probe: Probe
@@ -125,7 +125,7 @@ test_deadline_fires :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 1, 1, 4, completer())
+	exec.executor_init(&ex, db, 1, 1, 4)
 	defer exec.executor_shutdown(&ex)
 
 	probe: Probe
@@ -197,7 +197,7 @@ test_multi_loop_delivery :: proc(t: ^testing.T) {
 
 	// One shared executor, two independent nbio loops on two threads.
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 2, 2, 4, completer())
+	exec.executor_init(&ex, db, 2, 2, 4)
 	defer exec.executor_shutdown(&ex)
 
 	a := ML_Ctx{ex = &ex}
@@ -270,7 +270,7 @@ test_job_outliving_deadline_and_loop :: proc(t: ^testing.T) {
 	testing.expect_value(t, oerr, nil)
 
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 1, 1, 4, completer())
+	exec.executor_init(&ex, db, 1, 1, 4)
 
 	ctx := Outlive_Ctx{ex = &ex}
 	th := thread.create_and_start_with_poly_data(&ctx, outlive_loop_thread)

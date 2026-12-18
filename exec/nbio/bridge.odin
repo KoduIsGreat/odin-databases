@@ -59,19 +59,12 @@ Request_State :: enum u32 {
 	Abandoned, // the deadline won: on_timeout runs, the last holder frees the job
 }
 
-// completer returns an exec.Completer that delivers each finished job back onto
-// the loop that submitted it, so a single shared executor can serve any number
-// of nbio loops. REQUIRES every job submitted under it to embed Request as its
-// first field (and to be submitted via submit/submit_db/submit_io).
+// submit arms the request and queues it on the given lane, installing the
+// bridge's completion (Job.on_done) so the result comes back to this loop. Any
+// executor works, shared by any number of loops; its allocator must be
+// thread-safe (abandoned jobs are freed on a worker), as the default heap is.
 //
-// The shared executor's allocator must be thread-safe when more than one loop
-// submits concurrently, and because abandoned jobs are freed on a worker (the
-// default heap allocator is fine).
-completer :: proc() -> exec.Completer {
-	return exec.Completer{data = nil, notify = on_worker_complete}
-}
-
-// submit arms the request and queues it on the given lane. dur > 0 sets a
+// dur > 0 sets a
 // deadline: if it elapses before the job finishes, on_timeout runs on the loop
 // thread and the in-flight query is interrupted; finish then never runs. MUST
 // be called on a thread with a running nbio loop.
@@ -86,6 +79,7 @@ submit :: proc(
 	dur: time.Duration = 0,
 ) -> bool {
 	r.loop = nbio.current_thread_event_loop()
+	r.on_done = on_worker_complete
 	sync.atomic_store(&r.state, .Running)
 	sync.atomic_store(&r.holders, 2)
 
@@ -120,9 +114,10 @@ submit_io :: proc(ex: ^exec.Executor, r: ^Request, dur: time.Duration = 0) -> bo
 	return submit(ex, r, .IO, dur)
 }
 
-// on_worker_complete runs on a WORKER thread when run() returns.
+// on_worker_complete is the job's on_done: it runs on a WORKER thread when
+// run() returns.
 @(private)
-on_worker_complete :: proc(data: rawptr, job: ^exec.Job) {
+on_worker_complete :: proc(job: ^exec.Job) {
 	r := cast(^Request)job
 	if _, won := sync.atomic_compare_exchange_strong(&r.state, Request_State.Running, Request_State.Done); won {
 		// The request is still unanswered, so its loop is still alive.

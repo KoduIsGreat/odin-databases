@@ -232,9 +232,10 @@ main :: proc() {
 		return
 	}
 
-	// One shared executor for every server loop; the completer is loop-agnostic.
+	// One shared executor for every server loop: xn.submit_db routes each
+	// result back to the loop of the request that submitted it.
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 4, 4, 16, xn.completer()) // 4 DB workers, 4 IO, bg cap 16
+	exec.executor_init(&ex, db, 4, 4, 16) // 4 DB workers, 4 IO, bg cap 16
 
 	r := http.router_make()
 	defer http.router_destroy(r)
