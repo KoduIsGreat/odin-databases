@@ -40,11 +40,11 @@ scan_struct :: proc(
 	loc := #caller_location,
 ) -> Error where intrinsics.type_is_struct(T) {
 	if !rows.has_row {
-		return with_query(General_Error.No_Row, rows.query, loc)
+		return General_Error.No_Row
 	}
 
 	info := runtime.type_info_base(type_info_of(T))
-	si := info.variant.(runtime.Type_Info_Struct)
+	si := info.variant.(^runtime.Type_Info_Struct)
 
 	for ci in 0 ..< rows.col_count {
 		col_name := rows._cols[ci].name
@@ -57,17 +57,15 @@ scan_struct :: proc(
 					rows._values[ci],
 					rows._detached,
 				); !ok {
-					return with_query(
-						Scan_Error {
-							kind = .Column_Type_Mismatch,
-							col_idx = ci,
-							col_name = col_name,
-							dest_type = type_of(dest^),
-							value_type = vtype,
-						},
-						rows.query,
-						loc,
-					)
+					return Scan_Error {
+						query = rows.query,
+						loc = loc,
+						kind = .Column_Type_Mismatch,
+						col_idx = ci,
+						col_name = col_name,
+						dest_type = type_of(dest^),
+						value_type = vtype,
+					}
 				}
 				break
 			}
@@ -107,49 +105,43 @@ scan_values_impl :: proc(rows: ^Rows, dests: []any, loc: runtime.Source_Code_Loc
 	}
 
 	if len(dests) != rows.col_count {
-		return with_query(
-			Scan_Error {
-				kind = .Column_Count_Mismatch,
-				col_idx = -1,
-				col_name = "",
-				cols_got = len(dests),
-				cols_expected = rows.col_count,
-			},
-			rows.query,
-			loc,
-		)
+		return Scan_Error {
+			query = rows.query,
+			loc = loc,
+			kind = .Column_Count_Mismatch,
+			col_idx = -1,
+			col_name = "",
+			cols_got = len(dests),
+			cols_expected = rows.col_count,
+		}
 	}
 
 	for i in 0 ..< len(dests) {
 		d := dests[i]
 		ptr_info := runtime.type_info_base(type_info_of(d.id))
-		p, ok := ptr_info.variant.(runtime.Type_Info_Pointer)
+		p, ok := ptr_info.variant.(^runtime.Type_Info_Pointer)
 		if !ok {
-			return with_query(
-				Scan_Error {
-					kind = .Dest_Not_Pointer,
-					col_idx = i,
-					col_name = rows._cols[i].name,
-					dest_type = d.id,
-					value_type = rows._cols[i].type_id,
-				},
-				rows.query,
-				loc,
-			)
+			return Scan_Error {
+				query = rows.query,
+				loc = loc,
+				kind = .Dest_Not_Pointer,
+				col_idx = i,
+				col_name = rows._cols[i].name,
+				dest_type = d.id,
+				value_type = rows._cols[i].type_id,
+			}
 		}
 		dest_ptr := (^rawptr)(d.data)^
 		if vtype, ok := set_field(dest_ptr, 0, p.elem.id, rows._values[i], rows._detached); !ok {
-			return with_query(
-				Scan_Error {
-					kind = .Column_Type_Mismatch,
-					col_idx = i,
-					col_name = rows._cols[i].name,
-					dest_type = d.id,
-					value_type = vtype,
-				},
-				rows.query,
-				loc,
-			)
+			return Scan_Error {
+				query = rows.query,
+				loc = loc,
+				kind = .Column_Type_Mismatch,
+				col_idx = i,
+				col_name = rows._cols[i].name,
+				dest_type = d.id,
+				value_type = vtype,
+			}
 		}
 	}
 
@@ -385,7 +377,7 @@ set_field :: proc(
 @(private)
 maybe_union :: proc(tid: typeid) -> (inner: typeid, tag_offset: uintptr, tag_size: int, ok: bool) {
 	ti := runtime.type_info_base(type_info_of(tid))
-	u, is_union := ti.variant.(runtime.Type_Info_Union)
+	u, is_union := ti.variant.(^runtime.Type_Info_Union)
 	if !is_union {return}
 	if len(u.variants) != 1 || u.no_nil {return}
 	return u.variants[0].id, u.tag_offset, u.tag_type.size, true

@@ -23,24 +23,23 @@ import "base:runtime"
 
 @(private)
 db_query_row :: proc(db: ^DB, query_str: string, args: ..Value, loc := #caller_location) -> Row {
-	conn, created_at, cerr := pool_acquire(db)
+	pc, cerr := pool_acquire(db)
 	if cerr != nil {
 		return error_row(cerr)
 	}
 
-	handle, qerr := db.driver.query(conn, query_str, args)
+	handle, qerr := db.driver.query(pc.handle, query_str, args)
 	if qerr != nil {
-		pool_release(db, conn, created_at)
+		pool_release(db, pc)
 		return error_row(with_query(qerr, query_str, loc))
 	}
 
 	row := Row {
 		rows = {
 			db = db,
-			conn = conn,
+			_pc = pc,
 			handle = handle,
 			driver = db.driver,
-			created_at = created_at,
 			query = query_str,
 			loc = loc,
 		},
@@ -67,7 +66,6 @@ conn_query_row :: proc(
 	row := Row {
 		rows = {
 			db = nil,
-			conn = conn.handle,
 			handle = handle,
 			driver = conn.driver,
 			query = query_str,
@@ -101,7 +99,6 @@ tx_query_row :: proc(tx: ^Tx, query_str: string, args: ..Value, loc := #caller_l
 	row := Row {
 		rows = {
 			db = nil,
-			conn = tx.conn_handle,
 			handle = handle,
 			driver = tx.driver,
 			query = query_str,

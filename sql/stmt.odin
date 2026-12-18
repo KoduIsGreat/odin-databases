@@ -28,18 +28,15 @@ conn_prepare :: proc(conn: ^Conn, query_str: string, loc := #caller_location) ->
 			handle = handle,
 			driver = conn.driver,
 			query = query_str,
-		}, nil
+		},
+		nil
 }
 
 // prepare within a transaction (uses the Tx's underlying connection).
 @(private)
 tx_prepare :: proc(tx: ^Tx, query_str: string, loc := #caller_location) -> (Stmt, Error) {
 	if tx.done {
-		return {}, with_query(
-			Driver_Error{code = 0, message = "sql: transaction already completed"},
-			query_str,
-			loc,
-		)
+		return {}, Driver_Error{code = 0, message = "sql: transaction already completed", loc = loc, query = query_str}
 	}
 
 	handle, err := tx.driver.prepare(tx.conn_handle, query_str)
@@ -50,17 +47,14 @@ tx_prepare :: proc(tx: ^Tx, query_str: string, loc := #caller_location) -> (Stmt
 			handle = handle,
 			driver = tx.driver,
 			query = query_str,
-		}, nil
+		},
+		nil
 }
 
 // stmt_exec executes a prepared statement that doesn't return rows.
 stmt_exec :: proc(stmt: ^Stmt, args: []Value, loc := #caller_location) -> (Result, Error) {
 	if stmt.closed {
-		return {}, with_query(
-			Driver_Error{code = 0, message = "sql: statement is closed"},
-			stmt.query,
-			loc,
-		)
+		return {}, Driver_Error{code = 0, message = "sql: statement is closed", loc = loc, query = stmt.query}
 	}
 
 	result, err := stmt.driver.stmt_exec(stmt.handle, args)
@@ -79,11 +73,7 @@ stmt_exec :: proc(stmt: ^Stmt, args: []Value, loc := #caller_location) -> (Resul
 // before closing the Stmt or returning the connection.
 stmt_query :: proc(stmt: ^Stmt, args: []Value, loc := #caller_location) -> (Rows, Error) {
 	if stmt.closed {
-		return {}, with_query(
-			Driver_Error{code = 0, message = "sql: statement is closed"},
-			stmt.query,
-			loc,
-		)
+		return {}, Driver_Error{code = 0, message = "sql: statement is closed", query = stmt.query, loc = loc}
 	}
 
 	handle, err := stmt.driver.stmt_query(stmt.handle, args)
@@ -91,7 +81,6 @@ stmt_query :: proc(stmt: ^Stmt, args: []Value, loc := #caller_location) -> (Rows
 
 	return Rows {
 			db     = nil, // does not own the connection
-			conn   = stmt.conn_handle,
 			handle = handle,
 			driver = stmt.driver,
 			query  = stmt.query,

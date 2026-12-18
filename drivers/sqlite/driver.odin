@@ -30,6 +30,7 @@ driver := drv.Driver {
 	begin        = sqlite_begin,
 	tx_commit    = sqlite_tx_commit,
 	tx_rollback  = sqlite_tx_rollback,
+	interrupt    = sqlite_interrupt,
 }
 
 // --- Internal wrapper types ---
@@ -211,9 +212,11 @@ parse_int :: proc(s: string) -> (int, bool) {
 	return n, true
 }
 
-// Build column metadata. Names are borrowed from SQLite (valid until
-// the statement is finalized or reset). The slice itself is allocated
-// with the given allocator and must be freed on rows close.
+// Build column metadata. Names are COPIED: SQLite's column_name pointer is
+// only valid until the statement is re-prepared, which sqlite3_step does
+// automatically on its first call when a bound parameter can change the plan
+// (e.g. LIKE ? on an indexed column), so a name borrowed here, before the
+// first step, can dangle. Free with destroy_columns.
 @(private)
 build_columns :: proc(
 	stmt: ^sql3.stmt,
@@ -234,12 +237,20 @@ build_columns :: proc(
 			tid = decltype_to_typeid(string(decltype))
 		}
 		cols[i] = drv.Column {
-			name     = string(sql3.column_name(stmt, col)),
+			name     = strings.clone_from_cstring(sql3.column_name(stmt, col), allocator),
 			type_id  = tid,
 			nullable = true,
 		}
 	}
 	return cols
+}
+
+@(private)
+destroy_columns :: proc(cols: []drv.Column, allocator: mem.Allocator) {
+	for c in cols {
+		delete(c.name, allocator)
+	}
+	delete(cols, allocator)
 }
 
 // decltype_to_typeid maps a SQLite declared column type to the Odin typeid the
@@ -321,11 +332,21 @@ sqlite_open :: proc(
 		return nil, drv.Driver_Error{code = int(rc), message = "sqlite: failed to open"}
 	}
 
+	// Wait for a lock held by another connection instead of failing at once
+	// with SQLITE_BUSY: pooled connections (and database:exec, one connection
+	// per worker) write concurrently. Same default as common Go drivers.
+	sql3.busy_timeout(db, BUSY_TIMEOUT_MS)
+
 	conn := new(Sqlite_Conn, allocator)
 	conn.db = db
 	conn.allocator = allocator
 	return drv.Conn_Handle(conn), nil
 }
+
+// BUSY_TIMEOUT_MS is how long a statement waits for another connection's lock
+// before returning SQLITE_BUSY. Override per connection with
+// `PRAGMA busy_timeout = <ms>`.
+BUSY_TIMEOUT_MS :: 5000
 
 @(private)
 sqlite_close_conn :: proc(handle: drv.Conn_Handle) -> drv.Error {
@@ -347,6 +368,15 @@ sqlite_ping :: proc(handle: drv.Conn_Handle) -> drv.Error {
 @(private)
 sqlite_reset_conn :: proc(handle: drv.Conn_Handle) -> drv.Error {
 	return nil
+}
+
+// sqlite_interrupt aborts any statement running on this connection. Safe to
+// call from another thread (sqlite3_interrupt sets an atomic flag); the
+// in-flight step() then returns SQLITE_INTERRUPT, surfaced as a Driver_Error.
+@(private)
+sqlite_interrupt :: proc(handle: drv.Conn_Handle) {
+	conn := cast(^Sqlite_Conn)handle
+	sql3.interrupt(conn.db)
 }
 
 // --- Direct exec / query ---
@@ -591,7 +621,7 @@ sqlite_rows_close :: proc(handle: drv.Rows_Handle) -> drv.Error {
 	}
 
 	alloc := rows.conn.allocator
-	delete(rows.cols, alloc)
+	destroy_columns(rows.cols, alloc)
 	mem.free(rows, alloc)
 
 	if rc != sql3.OK {

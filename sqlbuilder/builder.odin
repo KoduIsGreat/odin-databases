@@ -19,7 +19,7 @@
 // the value matches the column's type:
 //
 //   b: Builder; init(&b); defer destroy(&b)
-//   select(&b, Users.id, Users.name)             // unknown column → won't compile
+//   select(&b, &Users.id, &Users.name)           // unknown column → won't compile
 //   from(&b, Users)
 //   where_(&b, ge(Users.age, 18))                // ge(Column($T), T) → "x" won't compile
 //   q, args := to_query(&b)
@@ -69,9 +69,11 @@ Builder :: struct {
 
 // Column_Base is the type-erased column descriptor: its table-qualified
 // identity, the Odin type it maps to, and whether the column is nullable.
-// `select`/`order_by` and other column-list contexts take `Column_Base` so
-// columns of different types can share one list — a `Column(T)` converts to
-// `Column_Base` implicitly (via its embedded base), so pass `SomeColumn`.
+// Single-column contexts (`order_by`'s `asc`/`desc`, predicates) take a
+// `Column(T)` or `Column_Base` by value: `Column(T)` converts implicitly via
+// its embedded base. Variadic column lists (`select`) take `^Column_Base`
+// instead, so pass `&Users.id`: Odin converts a `using`-embedded subtype in a
+// variadic only through a pointer, not by value.
 Column_Base :: struct {
 	table:    string,
 	name:     string,
@@ -359,14 +361,17 @@ _table_name :: proc(table: $T) -> string {
 	return table._info.name
 }
 
-select :: proc(b: ^Builder, cols: ..Column_Base) {
+// select writes `SELECT <cols>` (or `SELECT *` with no columns). Columns are
+// passed by pointer, e.g. `select(&b, &Users.id, &Users.name)`; they are read
+// immediately, never retained.
+select :: proc(b: ^Builder, cols: ..^Column_Base) {
 	if len(cols) == 0 {
 		strings.write_string(&b.buf, "SELECT *")
 	} else {
 		strings.write_string(&b.buf, "SELECT ")
 		for c, i in cols {
 			if i > 0 {strings.write_string(&b.buf, ", ")}
-			_write_qualified(b, c)
+			_write_qualified(b, c^)
 		}
 	}
 }
@@ -429,9 +434,9 @@ join :: proc(b: ^Builder, table: $T, on: Predicate, kind := Join_Kind.Inner) {
 //   }
 //
 //   sub: Builder; init(&sub); defer destroy(&sub)
-//   select(&sub, Users.id, Users.name); from(&sub, Users); where_(&sub, ge(Users.age, 18))
+//   select(&sub, &Users.id, &Users.name); from(&sub, Users); where_(&sub, ge(Users.age, 18))
 //   with(&b, Adults, &sub)
-//   select(&b, Adults.id, Adults.name); from(&b, Adults)
+//   select(&b, &Adults.id, &Adults.name); from(&b, Adults)
 //   // WITH adults AS (SELECT users.id, users.name FROM users WHERE users.age >= ?)
 //   //   SELECT adults.id, adults.name FROM adults
 //

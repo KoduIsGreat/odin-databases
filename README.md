@@ -176,7 +176,7 @@ value is a compile error:
 b: sb.Builder
 sb.init(&b); defer sb.destroy(&b)
 
-sb.select(&b, Users.id, Users.name)        // unknown column → won't compile
+sb.select(&b, &Users.id, &Users.name)      // unknown column → won't compile
 sb.from(&b, Users)
 sb.where_(&b, sb.ge(Users.age, 18))         // ge(Users.age, "x") → won't compile
 sb.order_by(&b, sb.desc(Users.age))
@@ -387,6 +387,8 @@ or `$ODB_INSTALL_DIR`); `just uninstall [dir]` removes it.
 | `database:driver` | `driver/` | driver contract (`Driver` vtable, `Value`, `Error`) |
 | `database:sqlbuilder` | `sqlbuilder/` | typed SQL builder |
 | `database:migrate` | `migrate/` | schema-migration runner (`up`/`down`/`to`/`status`) |
+| `database:exec` | `exec/` | async execution layer — runs blocking `sql` work on worker threads with pinned connections, lanes, bounded background jobs, cancellation, and graceful shutdown (for non-blocking servers) |
+| `database:exec/nbio` | `exec/nbio/` | bridges `exec` to `core:nbio` event loops (and so `core:http/server`) — delivers results onto the submitting loop thread, with per-request deadlines/cancellation ([HTTP.md](exec/nbio/HTTP.md), [example](examples/http)) |
 | `database:drivers/sqlite` | `drivers/sqlite/` | SQLite driver |
 | `database:drivers/postgres` | `drivers/postgres/` | pure-Odin PostgreSQL driver ([README](drivers/postgres/README.md)) |
 | `database:drivers/duckdb` | `drivers/duckdb/` | preliminary DuckDB driver (C API) ([README](drivers/duckdb/README.md)) |

@@ -28,7 +28,7 @@ import drv "database:driver"
 // be stack-local or dynamically built and need not outlive the query.
 returns_structs :: proc(e: ^Expectation, rows: []$T) -> ^Expectation where intrinsics.type_is_struct(T) {
 	ti := runtime.type_info_base(type_info_of(T))
-	si := ti.variant.(runtime.Type_Info_Struct)
+	si := ti.variant.(^runtime.Type_Info_Struct)
 
 	cols := make([]string, si.field_count, context.temp_allocator)
 	for i in 0 ..< si.field_count {
@@ -64,7 +64,7 @@ returns_structs :: proc(e: ^Expectation, rows: []$T) -> ^Expectation where intri
 with_struct_args :: proc(e: ^Expectation, args: $T) -> ^Expectation where intrinsics.type_is_struct(T) {
 	a := args
 	ti := runtime.type_info_base(type_info_of(T))
-	si := ti.variant.(runtime.Type_Info_Struct)
+	si := ti.variant.(^runtime.Type_Info_Struct)
 
 	vals := make([]drv.Value, si.field_count, e.mock.allocator)
 	base := uintptr(&a)
@@ -130,7 +130,7 @@ struct_field_value :: proc(a: any) -> drv.Value {
 	ti := runtime.type_info_base(type_info_of(a.id))
 
 	// A nil-able single-variant union (Maybe(T)) → its value, or NULL if None.
-	if u, is_union := ti.variant.(runtime.Type_Info_Union); is_union {
+	if u, is_union := ti.variant.(^runtime.Type_Info_Union); is_union {
 		if len(u.variants) == 1 && !u.no_nil {
 			if inner := reflect.get_union_variant(a); inner != nil {
 				return struct_field_value(inner)

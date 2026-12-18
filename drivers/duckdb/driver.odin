@@ -1053,7 +1053,7 @@ map_node :: proc(node: Node, tid: typeid, dest: rawptr, a: mem.Allocator) -> boo
 	}
 	ti := runtime.type_info_base(type_info_of(tid))
 	#partial switch info in ti.variant {
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		if node.kind != .List {return false}
 		count := len(node.children)
 		if count == 0 {
@@ -1068,7 +1068,7 @@ map_node :: proc(node: Node, tid: typeid, dest: rawptr, a: mem.Allocator) -> boo
 		}
 		(^runtime.Raw_Slice)(dest)^ = runtime.Raw_Slice{data, count}
 		return true
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		if node.kind != .List {return false}
 		n := min(info.count, len(node.children))
 		for i in 0 ..< n {
@@ -1076,7 +1076,7 @@ map_node :: proc(node: Node, tid: typeid, dest: rawptr, a: mem.Allocator) -> boo
 			if !map_node(node.children[i], info.elem.id, ep, a) {return false}
 		}
 		return true
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		if node.kind != .Struct {return false}
 		for fi in 0 ..< int(info.field_count) {
 			for ci in 0 ..< len(node.field_names) {
@@ -1088,7 +1088,7 @@ map_node :: proc(node: Node, tid: typeid, dest: rawptr, a: mem.Allocator) -> boo
 			}
 		}
 		return true
-	case runtime.Type_Info_Map:
+	case ^runtime.Type_Info_Map:
 		// A MAP arrives as a List of STRUCT(key, value) nodes (its physical form).
 		if node.kind != .List {return false}
 		rm := (^runtime.Raw_Map)(dest)
@@ -1224,7 +1224,7 @@ set_scalar :: proc(val: drv.Value, tid: typeid, dest: rawptr, a: mem.Allocator) 
 @(private)
 maybe_union :: proc(tid: typeid) -> (inner: typeid, tag_offset: uintptr, tag_size: int, ok: bool) {
 	ti := runtime.type_info_base(type_info_of(tid))
-	u, is_union := ti.variant.(runtime.Type_Info_Union)
+	u, is_union := ti.variant.(^runtime.Type_Info_Union)
 	if !is_union {return}
 	if len(u.variants) != 1 || u.no_nil {return}
 	return u.variants[0].id, u.tag_offset, u.tag_type.size, true

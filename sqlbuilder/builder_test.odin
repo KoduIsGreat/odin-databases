@@ -36,7 +36,7 @@ test_typed_select_where_order :: proc(t: ^testing.T) {
 	init(&b)
 	defer destroy(&b)
 
-	select(&b, Users.id, Users.name)
+	select(&b, &Users.id, &Users.name)
 	from(&b, Users)
 	where_(&b, ge(Users.age, 18))
 	where_(&b, ne(Users.name, "bot"))
@@ -132,12 +132,12 @@ test_typed_with :: proc(t: ^testing.T) {
 	sub: Builder
 	init(&sub)
 	defer destroy(&sub)
-	select(&sub, Users.id, Users.name)
+	select(&sub, &Users.id, &Users.name)
 	from(&sub, Users)
 	where_(&sub, ge(Users.age, 18))
 
 	with(&b, Adults, &sub)
-	select(&b, Adults.id, Adults.name)
+	select(&b, &Adults.id, &Adults.name)
 	from(&b, Adults)
 
 	q, args := to_query(&b)
@@ -169,7 +169,7 @@ test_typed_with_recursive :: proc(t: ^testing.T) {
 	raw_select(&sub, "1")
 
 	with(&b, Cnt, &sub, recursive = true)
-	select(&b, Cnt.n)
+	select(&b, &Cnt.n)
 	from(&b, Cnt)
 
 	q, _ := to_query(&b)
@@ -212,7 +212,7 @@ test_typed_join :: proc(t: ^testing.T) {
 	init(&b)
 	defer destroy(&b)
 
-	select(&b, Users.id, Posts.title)
+	select(&b, &Users.id, &Posts.title)
 	from(&b, Users)
 	join(&b, Posts, col_eq(Posts.user_id, Users.id))
 	where_(&b, ge(Users.age, 18))

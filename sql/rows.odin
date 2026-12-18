@@ -3,7 +3,6 @@ package sql
 import "base:runtime"
 import "core:mem"
 import "core:strings"
-import "core:time"
 
 // Rows is the result of a query. Call next() to advance to each row,
 // then scan() to read column values.
@@ -30,10 +29,9 @@ import "core:time"
 //   if err := sql.rows_err(&rows); err != nil { /* result truncated mid-stream */ }
 Rows :: struct {
 	db:         ^DB, // non-nil = owns the conn, release on close
-	conn:       Conn_Handle, // only used for pool release
+	_pc:        ^Pool_Conn, // the owned checkout, released on close (db != nil only)
 	handle:     Rows_Handle,
 	driver:     ^Driver,
-	created_at: time.Time, // used by pool_release to preserve max_lifetime
 	allocator:  mem.Allocator, // for _values / _cols
 	closed:     bool,
 	err:        Error, // set when next() stops; nil = clean EOF
@@ -97,10 +95,14 @@ columns :: proc(rows: ^Rows) -> []Column {
 // Values are BORROWED — valid only until the next call to next() or
 // rows_close().
 next :: proc(rows: ^Rows) -> bool {
-	if rows.closed {return false}
+	if rows.closed {
+		return false
+	}
 	if rows._values == nil {
 		cols := columns(rows)
-		if cols == nil {return false}
+		if cols == nil {
+			return false
+		}
 		alloc := rows.allocator if rows.allocator.procedure != nil else context.allocator
 		rows.allocator = alloc
 		rows.col_count = len(cols)
@@ -155,7 +157,9 @@ rows_close :: proc(rows: ^Rows) -> Error {
 		for &val in rows._values {
 			#partial switch &v in val {
 			case Custom_Value:
-				if v.free != nil {v.free(&v.storage, rows.allocator)}
+				if v.free != nil {
+					v.free(&v.storage, rows.allocator)
+				}
 			}
 		}
 	}
@@ -168,12 +172,14 @@ rows_close :: proc(rows: ^Rows) -> Error {
 		rows._cols = nil
 	}
 	if rows.db != nil {
-		pool_release(rows.db, rows.conn, rows.created_at)
+		pool_release(rows.db, rows._pc)
 	}
 	// A mid-stream iteration error is more useful than a close error, so it
 	// wins. Callers that consumed the loop without calling rows_err() still
 	// see it surfaced here.
-	if rows.err != nil {return rows.err}
+	if rows.err != nil {
+		return rows.err
+	}
 	return err
 }
 
@@ -215,7 +221,7 @@ detach_rows :: proc(rows: ^Rows) -> Error {
 	err := rows.driver.rows_close(rows.handle)
 	rows.handle = nil
 	if rows.db != nil {
-		pool_release(rows.db, rows.conn, rows.created_at)
+		pool_release(rows.db, rows._pc)
 		rows.db = nil
 	}
 	return err

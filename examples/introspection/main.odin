@@ -43,7 +43,7 @@ main :: proc() {
 	sb.init(&b)
 	defer sb.destroy(&b)
 
-	sb.select(&b, Users.id, Users.name, Users.email, Users.age, Users.rating)
+	sb.select(&b, &Users.id, &Users.name, &Users.email, &Users.age, &Users.rating)
 	sb.from(&b, Users)
 	sb.where_(&b, sb.ge(Users.age, 18))
 	sb.order_by(&b, sb.asc(Users.name))

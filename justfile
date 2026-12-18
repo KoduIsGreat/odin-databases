@@ -44,6 +44,11 @@ build: gen
 check:
     odin check . {{coll}}
 
+# Build/run the HTTP example (core:http/server + database:exec), e.g.
+# `just http-example run`. Listens on 127.0.0.1:8080; set PORT to change.
+http-example action="build":
+    odin {{action}} examples/http {{coll}}
+
 # Type-check every importable package in the repo. Library packages (and the
 # test-only `testing` example) get -no-entry-point so the check doesn't fail
 # looking for `main`.
@@ -53,6 +58,8 @@ check-all:
     odin check driver -no-entry-point {{coll}}
     odin check sqlbuilder -no-entry-point {{coll}}
     odin check migrate -no-entry-point {{coll}}
+    odin check exec -no-entry-point {{coll}}
+    odin check exec/nbio -no-entry-point {{coll}}
     odin check examples/quickstart {{coll}}
     odin check examples/query_builder {{coll}}
     odin check examples/introspection {{coll}}
@@ -61,8 +68,7 @@ check-all:
     odin check examples/migrations {{coll}}
     odin check examples/duckdb {{coll}}
     odin check examples/testing -no-entry-point {{coll}}
-    odin check drivers -no-entry-point {{coll}}
-    odin check drivers -no-entry-point {{coll}} -define:DATABASE_URL_DUCKDB=true
+    odin check examples/http {{coll}}
     odin check drivers/sqlite -no-entry-point {{coll}}
     odin check drivers/postgres -no-entry-point {{coll}}
     odin check drivers/postgres -no-entry-point {{coll}} -define:DATABASE_PG_TLS=true
@@ -88,6 +94,8 @@ test:
     odin test drivers/duckdb {{coll}}
     odin test sqlbuilder {{coll}}
     odin test migrate {{coll}}
+    odin test exec {{coll}}
+    odin test exec/nbio {{coll}}
     odin test tools/querygen {{coll}}
     odin test tools/migragen {{coll}}
     odin test tools/migranew {{coll}}
@@ -237,6 +245,10 @@ gen-migrations-example: (gen-migrations "examples/migrations/migrations" "exampl
 # Regenerate the query_builder example (struct mode: scangen + schemagen).
 gen-query-builder: (gen "examples/query_builder")
 
+# Regenerate the HTTP example: scanners + typed descriptors for its structs,
+# and its embedded migrations.
+gen-http-example: (gen "examples/http") (gen-migrations "examples/http/migrations" "examples/http")
+
 # Regenerate the introspection example from its schema.sql by materializing a
 # throwaway SQLite DB and running schemagen's DB front-end, then scangen so the
 # generated `//+sql:scan` structs get concrete scanners. Requires `sqlite3`.
@@ -261,7 +273,7 @@ gen-queries:
     rm -f "$db"
 
 # Regenerate every generated file in the repo.
-gen-all: gen gen-query-builder gen-introspection gen-queries gen-migrations-example
+gen-all: gen gen-query-builder gen-introspection gen-queries gen-migrations-example gen-http-example
 
 # Show what scangen would touch without writing anything (useful for CI guards).
 scan-check dir=".":
