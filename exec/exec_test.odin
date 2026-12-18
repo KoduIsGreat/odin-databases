@@ -346,3 +346,36 @@ test_cancelled_before_start_skips_run :: proc(t: ^testing.T) {
 	job_destroy(&blocker.base)
 	job_destroy(&j.base)
 }
+
+// --- run's temp allocations are reclaimed with the job, not leaked per worker ---
+
+Temp_Job :: struct {
+	using base: Job,
+	temp_is_job_arena: bool,
+}
+
+temp_run :: proc(jb: ^Job, conn: ^sql.Conn) {
+	j := cast(^Temp_Job)jb
+	// Libraries (e.g. sqlbuilder predicates) allocate on context.temp_allocator
+	// by default; on a long-lived worker that must not be the thread's own
+	// never-freed temp arena.
+	j.temp_is_job_arena = context.temp_allocator.data == job_allocator(jb).data
+}
+
+@(test)
+test_run_temp_allocator_is_job_scoped :: proc(t: ^testing.T) {
+	db, oerr := sql.open(&sqlite.driver, ":memory:")
+	testing.expect_value(t, oerr, nil)
+
+	ex: Executor
+	executor_init(&ex, db, 1, 1, 4)
+	defer executor_shutdown(&ex)
+
+	j := new_job(&ex, Temp_Job)
+	j.run = temp_run
+	j.on_done = signal_done
+	testing.expect(t, submit_db(&ex, &j.base))
+	wait(&j.base)
+	testing.expect(t, j.temp_is_job_arena)
+	job_destroy(&j.base)
+}

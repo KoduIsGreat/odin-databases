@@ -168,7 +168,8 @@ db_worker_fini :: proc(t: ^thread.Thread, data: rawptr) {
 @(thread_local) tls_ok: bool
 
 // worker_entry is the single task body for every job. It points the context
-// allocator at the job's arena (so scan output is reclaimed with the job),
+// (and temp) allocator at the job's arena (so scan output and scratch are
+// reclaimed with the job),
 // publishes the checkout id for cancellation, runs the work, then routes
 // completion: background jobs finish-and-free here; other jobs go to their
 // on_done hook, or finish-and-free here when they have none.
@@ -176,8 +177,13 @@ db_worker_fini :: proc(t: ^thread.Thread, data: rawptr) {
 worker_entry :: proc(t: thread.Task) {
 	job := cast(^Job)t.data
 
+	// Both allocators point at the job's arena: results and scratch are
+	// reclaimed with the job. The temp allocator matters too: libraries default
+	// to it (sqlbuilder predicates, fmt.tprintf), and the worker thread's own
+	// temp arena is never freed, so it would grow with every job.
 	ctx := context
 	ctx.allocator = virtual.arena_allocator(&job.arena)
+	ctx.temp_allocator = ctx.allocator
 	context = ctx
 
 	conn: ^sql.Conn = nil
@@ -257,6 +263,17 @@ new_job :: proc(ex: ^Executor, $T: typeid) -> ^T {
 	base.exec = ex
 	_ = virtual.arena_init_growing(&base.arena)
 	return j
+}
+
+// job_allocator returns the job's arena allocator: memory that lives exactly as
+// long as the job. run() already allocates there by default (context.allocator
+// points at it on the worker). Use it explicitly to copy a job's inputs before
+// submitting, when they come from memory that may die first, e.g. an HTTP
+// request a deadline can answer (and free) while run() is still reading.
+// Owned by one thread at a time: the submitter, then the worker, then whoever
+// completes the job.
+job_allocator :: proc(job: ^Job) -> mem.Allocator {
+	return virtual.arena_allocator(&job.arena)
 }
 
 // job_destroy releases a job's arena and the job itself. Called automatically
