@@ -245,6 +245,10 @@ gen-migrations-example: (gen-migrations "examples/migrations/migrations" "exampl
 # Regenerate the query_builder example (struct mode: scangen + schemagen).
 gen-query-builder: (gen "examples/query_builder")
 
+# Regenerate the HTTP example: scanners + typed descriptors for its structs,
+# and its embedded migrations.
+gen-http-example: (gen "examples/http") (gen-migrations "examples/http/migrations" "examples/http")
+
 # Regenerate the introspection example from its schema.sql by materializing a
 # throwaway SQLite DB and running schemagen's DB front-end, then scangen so the
 # generated `//+sql:scan` structs get concrete scanners. Requires `sqlite3`.
@@ -269,7 +273,7 @@ gen-queries:
     rm -f "$db"
 
 # Regenerate every generated file in the repo.
-gen-all: gen gen-query-builder gen-introspection gen-queries gen-migrations-example
+gen-all: gen gen-query-builder gen-introspection gen-queries gen-migrations-example gen-http-example
 
 # Show what scangen would touch without writing anything (useful for CI guards).
 scan-check dir=".":

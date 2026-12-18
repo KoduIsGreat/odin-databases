@@ -10,6 +10,7 @@ Focused, runnable examples for odin-databases. Each is its own package.
 | [`queries`](queries) | **querygen**: generate typed data-access procs from annotated `.sql` (`sql/queries.sql`). Result types are *described* against the schema; `:one`/`:many`/`:exec` cardinalities. | `just run-example queries` |
 | [`migrations`](migrations) | Schema migrations with the **`database:migrate`** runner: load `.sql` files with `from_dir`, `up`/`down`/`status`, timestamp-versioned, reversible. | `just run-example migrations` |
 | [`testing`](testing) | Testing database code with the **mock driver** — no real database needed. | `just test-example testing` |
+| [`http`](http) | A JSON API on **`core:http/server`** with the blocking database work on **`database:exec`** workers: CRUD with validation, transactions, pagination, per-request deadlines (504 + query interrupt), embedded migrations, graceful shutdown. | `just http-example run` |
 
 ## Code generation
 
@@ -20,6 +21,7 @@ out of the box. Regenerate after editing a struct, `schema.sql`, or query file:
 just gen-query-builder    # scangen + schemagen (struct mode) on query_builder
 just gen-introspection    # schemagen DB mode + scangen on introspection
 just gen-queries          # querygen on the queries example
+just gen-http-example     # scangen + schemagen + migragen on the http example
 just gen-all              # everything, including the repo root
 ```
 

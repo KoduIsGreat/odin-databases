@@ -1,19 +1,32 @@
-// A real HTTP server backed by database:exec + database:exec/nbio + core:http/server.
+// A JSON API over SQLite on core:http/server, with the blocking database work
+// on database:exec workers so the event loops never stall.
 //
-//   odin run examples/http -collection:database=.     (or: just http-example run)
+//   just http-example run          (or: odin run examples/http -collection:database=.)
 //
-// Listens on 127.0.0.1:8080 (set PORT to change). Then:
-//   curl 127.0.0.1:8080/users        -> [{"id":1,"name":"Alice","age":30},{"id":2,...}]
-//   curl 127.0.0.1:8080/users/1      -> {"id":1,"name":"Alice","age":30}
-//   curl 127.0.0.1:8080/users/999    -> 404
-//   curl 127.0.0.1:8080/slow         -> 504 after ~200ms (deadline + query cancel)
+// Configuration (environment):
+//   PORT          listen port on 127.0.0.1           (default 8080)
+//   DATABASE_URL  sqlite URL; migrated on startup    (default sqlite:///tmp/odin_http_example.db)
 //
-// Ctrl-C drains in-flight requests, then the executor, then closes the DB.
+// Routes:
+//   GET    /users?name=<prefix>&limit=<n>&offset=<n>   list (prefix filter, pagination)
+//   GET    /users/:id                                  get one        (404 if missing)
+//   POST   /users       {"name":"Ada","age":36}        create         (201 + Location)
+//   PUT    /users/:id   {"name":"Ada","age":37}        replace        (404 if missing)
+//   DELETE /users/:id                                  delete         (204, 404 if missing)
+//   GET    /report?n=<count>                           slow query; large n -> 504 + interrupt
 //
-// The server runs one nbio event loop per core. A single shared executor serves
-// all of them: each request's blocking query runs on a DB worker thread, and the
-// response is written back on the loop thread that owns the request (the bridge
-// routes each completion to the loop it was submitted from).
+// Invalid input gets 400 (malformed) or 422 (fails validation); every error
+// body is {"error": "..."}. Each request has a deadline (5s; 1s for /report).
+//
+// Files:
+//   web.odin       glue: jobs, submit with deadline, error -> status mapping
+//   users.odin     the users resource: handlers, queries, transactions
+//   report.odin    a long-running query interrupted by its deadline
+//   migrations/    schema, embedded into migrations.gen.odin by migragen
+//   *.gen.odin     generated (`just gen-http-example`); don't edit
+//
+// SIGTERM / Ctrl-C shuts down gracefully: stop accepting, answer every
+// in-flight request, then stop the executor, then close the database.
 package http_example
 
 import "core:fmt"
@@ -25,232 +38,49 @@ import "core:time"
 
 import http "core:http/server"
 
-import sqlite "database:drivers/sqlite"
+import dburl "database:dburl"
 import "database:exec"
-import xn "database:exec/nbio"
+import migrate "database:migrate"
 import sql "database:sql"
-import sb "database:sqlbuilder"
 
-DB_PATH :: "/tmp/odin_http_example.db"
+DEFAULT_PORT :: 8080
+DEFAULT_DATABASE_URL :: "sqlite:///tmp/odin_http_example.db"
 
-User :: struct {
-	id:   i64,
-	name: string,
-	age:  int,
-}
-
-Users := struct {
-	_info: sb.Table_Info,
-	id:    sb.Column(i64),
-	name:  sb.Column(string),
-	age:   sb.Column(int),
-} {
-	_info = {name = "users"},
-	id = {base = {table = "users", name = "id", type_id = i64}},
-	name = {base = {table = "users", name = "name", type_id = string}},
-	age = {base = {table = "users", name = "age", type_id = int}},
-}
-
-// get_users returns every user, or only the one with `id` when one is given.
-// Runs on a DB worker; results are allocated with `allocator` (the job's arena
-// by default, since the executor points context.allocator at it).
-get_users :: proc(
-	conn: ^sql.Conn,
-	id: Maybe(i64) = nil,
-	allocator := context.allocator,
-) -> (
-	users: [dynamic]User,
-	err: sql.Error,
-) {
-	b: sb.Builder
-	sb.init(&b)
-	defer sb.destroy(&b)
-	sb.select(&b, &Users.id, &Users.name, &Users.age)
-	sb.from(&b, Users)
-	if id, ok := id.?; ok {
-		sb.where_(&b, sb.eq(Users.id, id))
-	}
-	sb.order_by(&b, sb.asc(Users.id))
-	q, args := sb.to_query(&b)
-
-	rows := sql.query(conn, q, ..args) or_return
-	defer sql.rows_close(&rows)
-
-	context.allocator = allocator // scan clones strings with context.allocator
-	users = make([dynamic]User, allocator)
-	for sql.next(&rows) {
-		u: User
-		sql.scan(&rows, &u.id, &u.name, &u.age) or_return
-		append(&users, u)
-	}
-	return users, sql.rows_err(&rows)
-}
-
-// --- GET /users and GET /users/:id : DB-backed lookups with a deadline ---
-
-// Http_Job is the base of every job here: the bridge's Request plus the
-// request context, which stays parked until finish or on_timeout responds.
-Http_Job :: struct {
-	using req: xn.Request,
-	ctx:       ^http.Ctx,
-}
-
-Get_Users_Job :: struct {
-	using base: Http_Job,
-	id:        Maybe(i64),
-	users:     [dynamic]User, // lives in the job's arena
-}
-
-get_users_run :: proc(jb: ^exec.Job, conn: ^sql.Conn) {
-	j := cast(^Get_Users_Job)jb
-	j.users, j.err = get_users(conn, j.id)
-}
-
-get_users_finish :: proc(jb: ^exec.Job) {
-	j := cast(^Get_Users_Job)jb
-	// Raw nbio callbacks run with the loop's tick-scoped temp allocator.
-	context.temp_allocator = http.temp_allocator(j.ctx)
-
-	if j.err != nil {
-		log.errorf("get_users: %s", sql.err_to_string(j.err))
-		respond_status(j.ctx, .Internal_Server_Error)
-		return
-	}
-	if _, single := j.id.?; single {
-		if len(j.users) == 0 {
-			respond_status(j.ctx, .Not_Found)
-			return
-		}
-		respond_json(j.ctx, j.users[0])
-		return
-	}
-	respond_json(j.ctx, j.users[:])
-}
-
-handle_list_users :: proc(ex: rawptr, ctx: ^http.Ctx) {
-	submit_get_users(cast(^exec.Executor)ex, ctx, nil)
-}
-
-handle_get_user :: proc(ex: rawptr, ctx: ^http.Ctx) {
-	id, ok := http.route_param_int(ctx, "id")
-	if !ok {
-		respond_status(ctx, .Bad_Request)
-		return
-	}
-	submit_get_users(cast(^exec.Executor)ex, ctx, i64(id))
-}
-
-submit_get_users :: proc(ex: ^exec.Executor, ctx: ^http.Ctx, id: Maybe(i64)) {
-	j := exec.new_job(ex, Get_Users_Job)
-	j.ctx = ctx
-	j.id = id
-	j.run = get_users_run
-	j.finish = get_users_finish
-	j.on_timeout = respond_timeout
-
-	if !xn.submit_db(ex, &j.req, 5 * time.Second) {
-		respond_status(ctx, .Service_Unavailable) // executor draining
-		exec.job_destroy(&j.job)
-	}
-}
-
-// --- GET /slow : demonstrates the deadline (504) + cooperative cancellation ---
-
-Slow_Job :: struct {
-	using base: Http_Job,
-}
-
-slow_run :: proc(jb: ^exec.Job, conn: ^sql.Conn) {
-	for _ in 0 ..< 100 { 	// ~1s of work, but cooperatively cancellable
-		if exec.is_cancelled(jb) {return}
-		time.sleep(10 * time.Millisecond)
-	}
-}
-
-slow_finish :: proc(jb: ^exec.Job) {
-	j := cast(^Slow_Job)jb
-	context.temp_allocator = http.temp_allocator(j.ctx)
-	http.respond_plain(j.ctx, "done\n")
-}
-
-handle_slow :: proc(ex: rawptr, ctx: ^http.Ctx) {
-	ex := cast(^exec.Executor)ex
-	j := exec.new_job(ex, Slow_Job)
-	j.ctx = ctx
-	j.run = slow_run
-	j.finish = slow_finish
-	j.on_timeout = respond_timeout
-
-	if !xn.submit_db(ex, &j.req, 200 * time.Millisecond) { 	// short deadline
-		respond_status(ctx, .Service_Unavailable)
-		exec.job_destroy(&j.job)
-	}
-}
-
-// --- helpers ---
-
-// respond_timeout is every job's on_timeout (all embed Http_Job first).
-respond_timeout :: proc(r: ^xn.Request) {
-	ctx := (cast(^Http_Job)r).ctx
-	context.temp_allocator = http.temp_allocator(ctx)
-	respond_status(ctx, .Gateway_Timeout)
-}
-
-respond_json :: proc(ctx: ^http.Ctx, v: any) {
-	if err := http.respond_json(ctx, v); err != nil {
-		log.errorf("marshal response: %v", err)
-		respond_status(ctx, .Internal_Server_Error)
-	}
-}
-
-respond_status :: proc(ctx: ^http.Ctx, status: http.Status) {
-	ctx.res.status = status
-	http.respond(ctx)
-}
-
-seed_db :: proc() -> sql.Error {
-	db := sql.open(&sqlite.driver, DB_PATH) or_return
-	defer sql.close(db)
-	sql.exec(db, "DROP TABLE IF EXISTS users") or_return
-	sql.exec(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)") or_return
-	sql.exec(db, "INSERT INTO users (id, name, age) VALUES (?, ?, ?)", i64(1), "Alice", i64(30)) or_return
-	sql.exec(db, "INSERT INTO users (id, name, age) VALUES (?, ?, ?)", i64(2), "Bob", i64(25)) or_return
-	return nil
-}
+DB_WORKERS :: 4
+IO_WORKERS :: 1 // this service makes no outbound calls
+BG_CAP :: 16
 
 main :: proc() {
 	context.logger = log.create_console_logger(.Info)
+	defer log.destroy_console_logger(context.logger)
 
-	if err := seed_db(); err != nil {
-		fmt.eprintfln("seed: %s", sql.err_to_string(err))
-		return
+	port, port_ok := env_int("PORT", DEFAULT_PORT)
+	if !port_ok {
+		log.fatal("PORT must be a number")
+		os.exit(2)
+	}
+	url := os.lookup_env("DATABASE_URL", context.allocator) or_else DEFAULT_DATABASE_URL
+
+	db, err := open_database(url)
+	if err != "" {
+		log.fatalf("database: %s", err)
+		os.exit(1)
 	}
 
-	db, oerr := sql.open(&sqlite.driver, DB_PATH)
-	if oerr != nil {
-		fmt.eprintfln("open: %s", sql.err_to_string(oerr))
-		return
-	}
-
-	// One shared executor for every server loop: xn.submit_db routes each
-	// result back to the loop of the request that submitted it.
+	// One executor serves every server thread: each request's result comes
+	// back to the loop of the thread that submitted it.
 	ex: exec.Executor
-	exec.executor_init(&ex, db, 4, 4, 16) // 4 DB workers, 4 IO, bg cap 16
+	exec.executor_init(&ex, db, DB_WORKERS, IO_WORKERS, BG_CAP)
 
 	r := http.router_make()
 	defer http.router_destroy(r)
 	http.route_get(&r, "/users", http.handler(&ex, handle_list_users))
+	http.route_post(&r, "/users", http.body_parser, http.handler(&ex, handle_create_user))
 	http.route_get(&r, "/users/:id", http.handler(&ex, handle_get_user))
-	http.route_get(&r, "/slow", http.handler(&ex, handle_slow))
+	http.route_put(&r, "/users/:id", http.body_parser, http.handler(&ex, handle_update_user))
+	http.route_delete(&r, "/users/:id", http.handler(&ex, handle_delete_user))
+	http.route_get(&r, "/report", http.handler(&ex, handle_report))
 
-	port := 8080
-	if p, ok := os.lookup_env("PORT", context.temp_allocator); ok {
-		port, ok = strconv.parse_int(p)
-		if !ok {
-			fmt.eprintfln("invalid PORT %q", p)
-			return
-		}
-	}
 	s := http.server_make({port = port, handlers = {http.logged, http.router(&r)}})
 
 	terminal.set_termination_handler(proc "contextless" (s: rawptr) -> bool {
@@ -258,13 +88,44 @@ main :: proc() {
 	}, &s)
 	defer terminal.set_termination_handler(nil, nil)
 
-	fmt.printfln("listening on http://127.0.0.1:%d", port)
-	err := http.listen_and_serve(&s) // returns once in-flight requests have drained
-	if err != nil {
-		fmt.eprintfln("server error: %v", err)
+	log.infof("listening on http://127.0.0.1:%d (database %s)", port, url)
+	if serr := http.listen_and_serve(&s); serr != nil { 	// returns once drained
+		log.errorf("server: %v", serr)
 	}
 
-	// The server has drained, so no request is waiting on a job: stop the
-	// executor (finishing anything still queued, up to 5s), then the DB.
+	// No request is waiting on a job any more. Let queued work finish (up to
+	// 5s, then interrupt), join the workers, close the database.
 	exec.executor_shutdown(&ex, 5 * time.Second)
+	log.info("stopped")
+}
+
+// open_database opens url, enables WAL so readers don't block the writer (the
+// executor runs DB_WORKERS connections), and applies pending migrations.
+open_database :: proc(url: string) -> (db: ^sql.DB, err: string) {
+	derr: dburl.Error
+	db, derr = dburl.open_url(url)
+	if derr != nil {
+		return nil, dburl.error_to_string(derr)
+	}
+	if _, e := sql.exec(db, "PRAGMA journal_mode = WAL"); e != nil {
+		sql.close(db)
+		return nil, sql.err_to_string(e)
+	}
+	applied, merr := migrate.up(db, MIGRATIONS)
+	if merr != nil {
+		sql.close(db)
+		return nil, fmt.tprintf("migrate: %v", merr)
+	}
+	if applied > 0 {
+		log.infof("applied %d migration(s)", applied)
+	}
+	return db, ""
+}
+
+env_int :: proc(key: string, default: int) -> (int, bool) {
+	s, ok := os.lookup_env(key, context.temp_allocator)
+	if !ok {
+		return default, true
+	}
+	return strconv.parse_int(s)
 }
