@@ -44,7 +44,7 @@ scan_struct :: proc(
 	}
 
 	info := runtime.type_info_base(type_info_of(T))
-	si := info.variant.(runtime.Type_Info_Struct)
+	si := info.variant.(^runtime.Type_Info_Struct)
 
 	for ci in 0 ..< rows.col_count {
 		col_name := rows._cols[ci].name
@@ -119,7 +119,7 @@ scan_values_impl :: proc(rows: ^Rows, dests: []any, loc: runtime.Source_Code_Loc
 	for i in 0 ..< len(dests) {
 		d := dests[i]
 		ptr_info := runtime.type_info_base(type_info_of(d.id))
-		p, ok := ptr_info.variant.(runtime.Type_Info_Pointer)
+		p, ok := ptr_info.variant.(^runtime.Type_Info_Pointer)
 		if !ok {
 			return Scan_Error {
 				query = rows.query,
@@ -377,7 +377,7 @@ set_field :: proc(
 @(private)
 maybe_union :: proc(tid: typeid) -> (inner: typeid, tag_offset: uintptr, tag_size: int, ok: bool) {
 	ti := runtime.type_info_base(type_info_of(tid))
-	u, is_union := ti.variant.(runtime.Type_Info_Union)
+	u, is_union := ti.variant.(^runtime.Type_Info_Union)
 	if !is_union {return}
 	if len(u.variants) != 1 || u.no_nil {return}
 	return u.variants[0].id, u.tag_offset, u.tag_type.size, true
