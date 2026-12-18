@@ -176,7 +176,7 @@ value is a compile error:
 b: sb.Builder
 sb.init(&b); defer sb.destroy(&b)
 
-sb.select(&b, Users.id, Users.name)        // unknown column → won't compile
+sb.select(&b, &Users.id, &Users.name)      // unknown column → won't compile
 sb.from(&b, Users)
 sb.where_(&b, sb.ge(Users.age, 18))         // ge(Users.age, "x") → won't compile
 sb.order_by(&b, sb.desc(Users.age))

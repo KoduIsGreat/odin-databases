@@ -90,7 +90,7 @@ main :: proc() {
 		sb.init(&b)
 		defer sb.destroy(&b)
 
-		sb.select(&b, Users.id, Users.name, Users.age)
+		sb.select(&b, &Users.id, &Users.name, &Users.age)
 		sb.from(&b, Users)
 		sb.where_(&b, sb.ge(Users.age, 30))
 		sb.order_by(&b, sb.desc(Users.age))
@@ -121,7 +121,7 @@ main :: proc() {
 		sb.init(&b)
 		defer sb.destroy(&b)
 
-		sb.select(&b, Users.name, Posts.title)
+		sb.select(&b, &Users.name, &Posts.title)
 		sb.from(&b, Users)
 		sb.join(&b, Posts, sb.col_eq(Posts.user_id, Users.id))
 

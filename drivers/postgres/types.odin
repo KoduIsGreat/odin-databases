@@ -241,7 +241,7 @@ encode_param :: proc(buf: ^[dynamic]u8, v: drv.Value) -> (ok: bool) {
 		append(buf, ..transmute([]u8)fmt.bprintf(tmp[:], "%d", val))
 	case f64:
 		tmp: [40]u8
-		append(buf, ..strconv.generic_ftoa(tmp[:], val, 'g', -1, 64))
+		append(buf, ..strconv.generic_ftoa(tmp[:], val, 'g', -1, 64, {}))
 	case string:
 		append(buf, ..transmute([]u8)val)
 	case []byte:
