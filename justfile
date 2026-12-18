@@ -44,12 +44,10 @@ build: gen
 check:
     odin check . {{coll}}
 
-# Build/run the HTTP example. Needs a laytan/odin-http checkout; the `http`
-# collection points at the parent dir, so clone it as a sibling of this repo:
-#   git clone https://github.com/laytan/odin-http ../odin-http
-# Then: `just http-example` (or `just http-example run`).
+# Build/run the HTTP example (core:http/server + database:exec), e.g.
+# `just http-example run`. Listens on 127.0.0.1:8080; set PORT to change.
 http-example action="build":
-    odin {{action}} examples/http {{coll}} -collection:http=..
+    odin {{action}} examples/http {{coll}}
 
 # Type-check every importable package in the repo. Library packages (and the
 # test-only `testing` example) get -no-entry-point so the check doesn't fail
@@ -70,8 +68,7 @@ check-all:
     odin check examples/migrations {{coll}}
     odin check examples/duckdb {{coll}}
     odin check examples/testing -no-entry-point {{coll}}
-    odin check drivers -no-entry-point {{coll}}
-    odin check drivers -no-entry-point {{coll}} -define:DATABASE_URL_DUCKDB=true
+    odin check examples/http {{coll}}
     odin check drivers/sqlite -no-entry-point {{coll}}
     odin check drivers/postgres -no-entry-point {{coll}}
     odin check drivers/postgres -no-entry-point {{coll}} -define:DATABASE_PG_TLS=true

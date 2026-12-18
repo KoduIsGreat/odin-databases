@@ -15,7 +15,6 @@ import sqlite "database:drivers/sqlite"
 Probe :: struct {
 	done:        bool,
 	replied:     bool,
-	dropped:     bool,
 	timed_out:   bool,
 	result:      i64,
 	finish_tid:  int,
@@ -28,8 +27,8 @@ Req :: struct {
 	result:    i64,
 }
 
-// pump drives the loop until the request is fully resolved (finish always runs,
-// and is terminal), with a wall-clock guard so a bug can't hang the suite.
+// pump drives the loop until the request is resolved (by finish or by
+// on_timeout), with a wall-clock guard so a bug can't hang the suite.
 @(private = "file")
 pump :: proc(p: ^Probe) {
 	start := time.tick_now()
@@ -65,13 +64,8 @@ query_run :: proc(jb: ^exec.Job, conn: ^sql.Conn) {
 
 reply_finish :: proc(jb: ^exec.Job) {
 	r := cast(^Req)jb
-	if r.responded {
-		r.probe.dropped = true
-	} else {
-		r.responded = true
-		r.probe.result = r.result
-		r.probe.replied = true
-	}
+	r.probe.result = r.result
+	r.probe.replied = true
 	r.probe.finish_tid = sync.current_thread_id()
 	r.probe.done = true
 }
@@ -99,13 +93,12 @@ test_delivery_on_loop_thread :: proc(t: ^testing.T) {
 
 	testing.expect(t, probe.done)
 	testing.expect(t, probe.replied)
-	testing.expect(t, !probe.dropped)
 	testing.expect_value(t, probe.result, i64(7))
 	// finish ran on THIS (the loop) thread, not the worker.
 	testing.expect_value(t, probe.finish_tid, sync.current_thread_id())
 }
 
-// --- test 2: a deadline fires, cancels the job, and the result is dropped ---
+// --- test 2: a deadline fires, answers, and cancels the job; finish never runs ---
 
 slow_run :: proc(jb: ^exec.Job, conn: ^sql.Conn) {
 	for _ in 0 ..< 400 {
@@ -120,6 +113,7 @@ slow_timeout :: proc(rq: ^Request) {
 	r := cast(^Req)rq
 	r.probe.timed_out = true
 	r.probe.timeout_tid = sync.current_thread_id()
+	r.probe.done = true
 }
 
 @(test)
@@ -144,12 +138,15 @@ test_deadline_fires :: proc(t: ^testing.T) {
 	testing.expect(t, submit_db(&ex, &r.req, 30 * time.Millisecond))
 	pump(&probe)
 
+	// Give the cancelled worker time to return; finish must still not run.
+	for _ in 0 ..< 10 {
+		nbio.tick(5 * time.Millisecond)
+	}
+
 	testing.expect(t, probe.done)
 	testing.expect(t, probe.timed_out) // the deadline produced the response
-	testing.expect(t, probe.dropped) // the late completion was dropped
-	testing.expect(t, !probe.replied) // no normal reply happened
+	testing.expect(t, !probe.replied) // finish never ran for the abandoned job
 	testing.expect_value(t, probe.timeout_tid, sync.current_thread_id())
-	testing.expect_value(t, probe.finish_tid, sync.current_thread_id())
 }
 
 // --- test 3: with two loops sharing one executor, each completion is delivered
@@ -219,4 +216,71 @@ test_multi_loop_delivery :: proc(t: ^testing.T) {
 	// the key assertion: each request's finish ran on ITS OWN loop thread.
 	testing.expect_value(t, a.finish_tid, a.tid)
 	testing.expect_value(t, b.finish_tid, b.tid)
+}
+
+// --- test 4: a job that outlives its deadline must not touch its loop ---
+//
+// Once the deadline has answered (a 504), nothing is waiting on the job any
+// more, so a server may drain and destroy that loop while the job still runs
+// (a driver without interrupt, or blocking IO that ignores is_cancelled). When
+// the job finally returns it must not deliver to the dead loop.
+
+Outlive_Ctx :: struct {
+	ex:        ^exec.Executor,
+	timed_out: bool,
+	finished:  bool, // atomic: finish must never run for an abandoned job
+}
+
+outlive_run :: proc(jb: ^exec.Job, conn: ^sql.Conn) {
+	time.sleep(150 * time.Millisecond) // ignores cancellation on purpose
+}
+
+outlive_finish :: proc(jb: ^exec.Job) {
+	ctx := cast(^Outlive_Ctx)jb.userdata
+	sync.atomic_store(&ctx.finished, true)
+}
+
+outlive_timeout :: proc(rq: ^Request) {
+	ctx := cast(^Outlive_Ctx)rq.userdata
+	ctx.timed_out = true
+}
+
+outlive_loop_thread :: proc(ctx: ^Outlive_Ctx) {
+	nbio.acquire_thread_event_loop()
+
+	r := exec.new_job(ctx.ex, Req)
+	r.run = outlive_run
+	r.finish = outlive_finish
+	r.on_timeout = outlive_timeout
+	r.userdata = rawptr(ctx)
+	submit_db(ctx.ex, &r.req, 20 * time.Millisecond)
+
+	start := time.tick_now()
+	for !ctx.timed_out && time.tick_since(start) < 3 * time.Second {
+		nbio.tick(5 * time.Millisecond)
+	}
+	// The deadline answered: like a drained server thread, tear the loop down
+	// while the job is still running on its worker.
+	nbio.release_thread_event_loop()
+}
+
+@(test)
+test_job_outliving_deadline_and_loop :: proc(t: ^testing.T) {
+	db, oerr := sql.open(&sqlite.driver, ":memory:")
+	testing.expect_value(t, oerr, nil)
+
+	ex: exec.Executor
+	exec.executor_init(&ex, db, 1, 1, 4, completer())
+
+	ctx := Outlive_Ctx{ex = &ex}
+	th := thread.create_and_start_with_poly_data(&ctx, outlive_loop_thread)
+	thread.join(th) // loop is gone; the job is still sleeping on its worker
+	thread.destroy(th)
+
+	// Graceful: waits for the job to return (and be freed, or the tracking
+	// allocator reports a leak).
+	exec.executor_shutdown(&ex, 2 * time.Second)
+
+	testing.expect(t, ctx.timed_out)
+	testing.expect(t, !sync.atomic_load(&ctx.finished), "finish ran for a job whose deadline already answered")
 }

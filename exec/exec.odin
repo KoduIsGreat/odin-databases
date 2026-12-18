@@ -10,7 +10,7 @@
 //     is plain sequential code; the "async" boundary is paid once, here.
 //   - finish(j):    DELIVER the result — runs wherever the Completer decides.
 //     It must not block or touch the database. With inline_completer it runs on
-//     the worker; a future nbio completer would run it on the loop thread.
+//     the worker; database:exec/nbio's completer runs it on the loop thread.
 //
 // Connections are PINNED one-per-DB-worker via the thread pool's start/stop
 // hooks (see db_worker_init / db_worker_fini). A run therefore always operates
@@ -190,7 +190,10 @@ worker_entry :: proc(t: thread.Task) {
 		intrinsics.atomic_store(&job.checkout, tls_conn.id)
 	}
 
-	if job.run != nil {
+	// A job cancelled while still queued (e.g. its deadline already answered)
+	// is skipped: its result would be discarded anyway. Only an individual
+	// cancel counts; a draining executor still finishes queued work.
+	if job.run != nil && !intrinsics.atomic_load(&job.cancelled) {
 		job.run(job, conn)
 	}
 
@@ -306,11 +309,13 @@ is_cancelled :: proc(job: ^Job) -> bool {
 	return intrinsics.atomic_load(&job.cancelled) || intrinsics.atomic_load(&job.exec.draining)
 }
 
-// cancel requests cancellation of a single in-flight job: it sets the
-// cooperative flag and, if the job is mid-query on a connection whose driver
-// supports it, interrupts that query (which returns a driver error). Safe to
-// call from any thread. A query already returned, or a driver without interrupt
-// support, simply relies on the cooperative flag.
+// cancel requests cancellation of a single job. Safe to call from any thread.
+//   - Still queued: run() is skipped when a worker picks it up; the completer
+//     is still notified, so the job is delivered/freed as usual.
+//   - Running: sets the cooperative flag (see is_cancelled) and, if the job is
+//     mid-query on a connection whose driver supports it, interrupts that query
+//     (which returns a driver error). A driver without interrupt support
+//     relies on the cooperative flag alone.
 //
 // LIFETIME: only valid while the executor is running. Do not call cancel (or
 // otherwise act on a job) after executor_shutdown has returned — shutdown closes

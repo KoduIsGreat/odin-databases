@@ -5,7 +5,7 @@ import "core:sync"
 // inline_completer runs finish on the worker thread and then frees the job. Use
 // it for fire-style request handling where finish itself performs the side
 // effect (write a response, emit a log) and nothing needs to wait. This is the
-// "phase 1" completer that needs no event loop; a future nbio completer would
+// completer that needs no event loop; database:exec/nbio's completer would
 // instead defer finish onto the loop thread.
 inline_completer :: proc() -> Completer {
 	return Completer{data = nil, notify = inline_notify}

@@ -296,3 +296,48 @@ test_done_list_bounded :: proc(t: ^testing.T) {
 	done := thread.pool_num_done(&ex.db_pool)
 	testing.expect(t, done <= WORKERS, "completed-task list grew unbounded — worker reap missing")
 }
+
+// --- a job cancelled while still queued never runs ---
+
+Queued_Job :: struct {
+	using base: Job,
+	ran:        bool, // atomic
+}
+
+queued_blocker_run :: proc(jb: ^Job, conn: ^sql.Conn) {
+	gate := cast(^sync.Sema)jb.userdata
+	sync.sema_wait(gate) // occupy the only DB worker until released
+}
+
+queued_run :: proc(jb: ^Job, conn: ^sql.Conn) {
+	j := cast(^Queued_Job)jb
+	intrinsics.atomic_store(&j.ran, true)
+}
+
+@(test)
+test_cancelled_before_start_skips_run :: proc(t: ^testing.T) {
+	db, oerr := sql.open(&sqlite.driver, ":memory:")
+	testing.expect_value(t, oerr, nil)
+
+	ex: Executor
+	executor_init(&ex, db, 1, 1, 4, signal_completer())
+	defer executor_shutdown(&ex)
+
+	gate: sync.Sema
+	blocker := new_job(&ex, Queued_Job)
+	blocker.run = queued_blocker_run
+	blocker.userdata = &gate
+	testing.expect(t, submit_db(&ex, &blocker.base))
+
+	j := new_job(&ex, Queued_Job)
+	j.run = queued_run
+	testing.expect(t, submit_db(&ex, &j.base)) // queued behind the blocker
+	cancel(&j.base) // e.g. its deadline fired while it waited
+
+	sync.sema_post(&gate)
+	wait(&blocker.base)
+	wait(&j.base) // still completes (the completer is notified)...
+	testing.expect(t, !intrinsics.atomic_load(&j.ran)) // ...without running
+	job_destroy(&blocker.base)
+	job_destroy(&j.base)
+}
